@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { FHE, euint32, ebool } from "@fhevm/solidity/lib/FHE.sol";
+import { SepoliaConfig } from "@fhevm/solidity/config/ZamaConfig.sol";
+
+contract PpdScreening_FHE is SepoliaConfig {
+    struct EncryptedScreening {
+        uint256 screeningId;
+        address userAddress;
+        euint32 encryptedMoodScore;
+        euint32 encryptedSleepScore;
+        euint32 encryptedAnxietyScore;
+        euint32 encryptedSupportScore;
+        uint256 timestamp;
+    }
+
+    struct ScreeningResult {
+        string riskLevel;
+        string recommendation;
+        bool isRevealed;
+    }
+
+    uint256 public screeningCount;
+    mapping(uint256 => EncryptedScreening) public encryptedScreenings;
+    mapping(uint256 => ScreeningResult) public screeningResults;
+    mapping(uint256 => uint256) private requestToScreeningId;
+
+    event ScreeningSubmitted(uint256 indexed screeningId, address indexed user);
+    event AnalysisRequested(uint256 indexed screeningId);
+    event ResultReady(uint256 indexed screeningId, string riskLevel);
+
+    modifier onlyUser(uint256 screeningId) {
+        require(msg.sender == encryptedScreenings[screeningId].userAddress, "Not authorized");
+        _;
+    }
+
+    function submitEncryptedScreening(
+        euint32 moodScore,
+        euint32 sleepScore,
+        euint32 anxietyScore,
+        euint32 supportScore
+    ) public {
+        screeningCount += 1;
+        uint256 newId = screeningCount;
+
+        encryptedScreenings[newId] = EncryptedScreening({
+            screeningId: newId,
+            userAddress: msg.sender,
+            encryptedMoodScore: moodScore,
+            encryptedSleepScore: sleepScore,
+            encryptedAnxietyScore: anxietyScore,
+            encryptedSupportScore: supportScore,
+            timestamp: block.timestamp
+        });
+
+        screeningResults[newId] = ScreeningResult({
+            riskLevel: "",
+            recommendation: "",
+            isRevealed: false
+        });
+
+        emit ScreeningSubmitted(newId, msg.sender);
+    }
+
+    function requestAnalysis(uint256 screeningId) public onlyUser(screeningId) {
+        require(!screeningResults[screeningId].isRevealed, "Already analyzed");
+
+        EncryptedScreening storage screening = encryptedScreenings[screeningId];
+        
+        bytes32[] memory ciphertexts = new bytes32[](4);
+        ciphertexts[0] = FHE.toBytes32(screening.encryptedMoodScore);
+        ciphertexts[1] = FHE.toBytes32(screening.encryptedSleepScore);
+        ciphertexts[2] = FHE.toBytes32(screening.encryptedAnxietyScore);
+        ciphertexts[3] = FHE.toBytes32(screening.encryptedSupportScore);
+
+        uint256 reqId = FHE.requestDecryption(ciphertexts, this.analyzeScreening.selector);
+        requestToScreeningId[reqId] = screeningId;
+
+        emit AnalysisRequested(screeningId);
+    }
+
+    function analyzeScreening(
+        uint256 requestId,
+        bytes memory cleartexts,
+        bytes memory proof
+    ) public {
+        uint256 screeningId = requestToScreeningId[requestId];
+        require(screeningId != 0, "Invalid request");
+
+        ScreeningResult storage result = screeningResults[screeningId];
+        require(!result.isRevealed, "Already analyzed");
+
+        FHE.checkSignatures(requestId, cleartexts, proof);
+
+        uint32[] memory scores = abi.decode(cleartexts, (uint32[]));
+        uint32 totalScore = scores[0] + scores[1] + scores[2] - scores[3];
+
+        (result.riskLevel, result.recommendation) = _calculateRisk(totalScore);
+        result.isRevealed = true;
+
+        emit ResultReady(screeningId, result.riskLevel);
+    }
+
+    function _calculateRisk(uint32 score) private pure returns (string memory, string memory) {
+        if (score > 75) {
+            return ("High Risk", "Please consult a healthcare professional immediately");
+        } else if (score > 50) {
+            return ("Moderate Risk", "Consider scheduling a consultation with your doctor");
+        } else if (score > 25) {
+            return ("Low Risk", "Monitor your symptoms and consider self-care strategies");
+        } else {
+            return ("Minimal Risk", "Continue with your current routine");
+        }
+    }
+
+    function getResult(uint256 screeningId) public view onlyUser(screeningId) returns (
+        string memory riskLevel,
+        string memory recommendation,
+        bool isRevealed
+    ) {
+        ScreeningResult storage r = screeningResults[screeningId];
+        return (r.riskLevel, r.recommendation, r.isRevealed);
+    }
+
+    function getScreeningTimestamp(uint256 screeningId) public view onlyUser(screeningId) returns (uint256) {
+        return encryptedScreenings[screeningId].timestamp;
+    }
+}
